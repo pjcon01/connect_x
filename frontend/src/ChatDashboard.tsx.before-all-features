@@ -1,0 +1,999 @@
+﻿
+import { useEffect, useMemo, useRef, useState } from "react";
+import { openDB, type DBSchema } from "idb";
+import {
+  MessageCircle, Search, Send, LogOut, ArrowLeft,
+  Wifi, WifiOff, Circle, RefreshCw, Reply, X
+} from "lucide-react";
+import "./ChatDashboard.css";
+
+const API = import.meta.env.VITE_API_URL || "http://127.0.0.1:8000";
+const WS = API.replace(/^http/, "ws");
+
+type User = {
+  id: number;
+  full_name: string;
+  username: string;
+};
+
+type Contact = {
+  user_id: number;
+  full_name: string;
+  username: string;
+  profile_picture_url: string | null;
+};
+
+type LocalMessage = {
+  message_id: string;
+  conversation_id: string;
+  from_user_id: number;
+  to_user_id: number;
+  text: string;
+  sent_at: string;
+  status: "sending" | "delivered" | "offline" | "received" | "read";
+  reply_to_message_id?: string;
+  reply_to_text?: string;
+};
+
+interface ConnectXDB extends DBSchema {
+  messages: {
+    key: string;
+    value: LocalMessage;
+    indexes: {
+      "by-conversation": string;
+    };
+  };
+  contacts: {
+    key: number;
+    value: Contact;
+  };
+}
+
+const database = openDB<ConnectXDB>("connectx-local", 2, {
+  upgrade(db) {
+    if (!db.objectStoreNames.contains("messages")) {
+      const store = db.createObjectStore("messages", {
+        keyPath: "message_id"
+      });
+      store.createIndex("by-conversation", "conversation_id");
+    }
+
+    if (!db.objectStoreNames.contains("contacts")) {
+      db.createObjectStore("contacts", {
+        keyPath: "user_id"
+      });
+    }
+  }
+});
+
+function conversationId(a: number, b: number) {
+  return [a, b].sort((x, y) => x - y).join(":");
+}
+
+function formatChatTime(value: string) {
+  const date = new Date(value);
+  const now = new Date();
+
+  if (date.toDateString() === now.toDateString()) {
+    return date.toLocaleTimeString([], {
+      hour: "2-digit",
+      minute: "2-digit"
+    });
+  }
+
+  const yesterday = new Date();
+  yesterday.setDate(now.getDate() - 1);
+
+  if (date.toDateString() === yesterday.toDateString()) {
+    return "Yesterday";
+  }
+
+  return date.toLocaleDateString([], {
+    day: "2-digit",
+    month: "short"
+  });
+}
+
+function ChatDashboard({
+  user,
+  onLogout
+}: {
+  user: User;
+  onLogout: () => void;
+}) {
+  const [query, setQuery] = useState("");
+  const [searchResults, setSearchResults] = useState<Contact[]>([]);
+  const [savedContacts, setSavedContacts] = useState<Contact[]>([]);
+  const [allMessages, setAllMessages] = useState<LocalMessage[]>([]);
+  const [selected, setSelected] = useState<Contact | null>(null);
+  const [messages, setMessages] = useState<LocalMessage[]>([]);
+  const [onlineUsers, setOnlineUsers] = useState<Set<number>>(new Set());
+  const [connected, setConnected] = useState(false);
+  const [typing, setTyping] = useState(false);
+  const [messageText, setMessageText] = useState("");
+  const [replyingTo, setReplyingTo] = useState<LocalMessage | null>(null);
+  const [searching, setSearching] = useState(false);
+  const [error, setError] = useState("");
+
+  const socketRef = useRef<WebSocket | null>(null);
+  const reconnectRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const typingRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const bottomRef = useRef<HTMLDivElement | null>(null);
+  const selectedRef = useRef<Contact | null>(null);
+
+  const token = localStorage.getItem("connectx_token");
+
+  const contactsById = useMemo(() => {
+    return new Map(savedContacts.map(contact => [
+      contact.user_id,
+      contact
+    ]));
+  }, [savedContacts]);
+
+  const recentChats = useMemo(() => {
+    const grouped = new Map<string, LocalMessage[]>();
+
+    for (const message of allMessages) {
+      const existing = grouped.get(message.conversation_id) || [];
+      existing.push(message);
+      grouped.set(message.conversation_id, existing);
+    }
+
+    return Array.from(grouped.entries()).map(([id, conversationMessages]) => {
+      const sorted = [...conversationMessages].sort(
+        (a, b) =>
+          new Date(b.sent_at).getTime() - new Date(a.sent_at).getTime()
+      );
+
+      const lastMessage = sorted[0];
+      const otherUserId =
+        lastMessage.from_user_id === user.id
+          ? lastMessage.to_user_id
+          : lastMessage.from_user_id;
+
+      const contact = contactsById.get(otherUserId) || {
+        user_id: otherUserId,
+        full_name: "ConnectX user",
+        username: "",
+        profile_picture_url: null
+      };
+
+      const unreadCount = conversationMessages.filter(
+        message =>
+          message.to_user_id === user.id &&
+          message.status === "received"
+      ).length;
+
+      return {
+        id,
+        contact,
+        lastMessage,
+        unreadCount
+      };
+    }).sort(
+      (a, b) =>
+        new Date(b.lastMessage.sent_at).getTime() -
+        new Date(a.lastMessage.sent_at).getTime()
+    );
+  }, [allMessages, contactsById, user.id]);
+
+  const saveContact = async (contact: Contact) => {
+    const db = await database;
+    await db.put("contacts", contact);
+
+    setSavedContacts(previous => {
+      const withoutContact = previous.filter(
+        item => item.user_id !== contact.user_id
+      );
+      return [...withoutContact, contact];
+    });
+  };
+
+  const markConversationRead = async (contactId: number) => {
+    const db = await database;
+    const id = conversationId(user.id, contactId);
+
+    const history = await db.getAllFromIndex(
+      "messages",
+      "by-conversation",
+      id
+    );
+
+    const unread = history.filter(
+      message =>
+        message.to_user_id === user.id &&
+        message.status === "received"
+    );
+
+    if (unread.length === 0) return;
+
+    for (const message of unread) {
+      message.status = "read";
+      await db.put("messages", message);
+
+      const socket = socketRef.current;
+      if (socket?.readyState === WebSocket.OPEN) {
+        socket.send(JSON.stringify({
+          type: "read_receipt",
+          to_user_id: contactId,
+          message_id: message.message_id
+        }));
+      }
+    }
+
+    setAllMessages(previous =>
+      previous.map(message =>
+        message.conversation_id === id &&
+        message.to_user_id === user.id &&
+        message.status === "received"
+          ? { ...message, status: "read" }
+          : message
+      )
+    );
+
+    if (selectedRef.current?.user_id === contactId) {
+      setMessages(previous =>
+        previous.map(message =>
+          message.to_user_id === user.id &&
+          message.status === "received"
+            ? { ...message, status: "read" }
+            : message
+        )
+      );
+    }
+  };
+
+  const openConversation = (contact: Contact) => {
+    selectedRef.current = contact;
+    setSelected(contact);
+    setTyping(false);
+    setError("");
+    void saveContact(contact);
+    void markConversationRead(contact.user_id);
+  };
+
+  // Restore saved contacts and message history from this browser.
+  useEffect(() => {
+    let active = true;
+
+    async function loadLocalData() {
+      try {
+        const db = await database;
+        const [storedContacts, storedMessages] = await Promise.all([
+          db.getAll("contacts"),
+          db.getAll("messages")
+        ]);
+
+        if (!active) return;
+
+        setSavedContacts(storedContacts);
+        setAllMessages(storedMessages);
+      } catch {
+        if (active) {
+          setError("Unable to load your local chat history.");
+        }
+      }
+    }
+
+    void loadLocalData();
+
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // Keep one WebSocket connection while switching conversations.
+  useEffect(() => {
+    if (!token) return;
+
+    let active = true;
+
+    const connect = () => {
+      if (!active) return;
+
+      const socket = new WebSocket(
+        `${WS}/ws/chat?token=${encodeURIComponent(token)}`
+      );
+
+      socketRef.current = socket;
+
+      socket.onopen = () => {
+        if (active) {
+          setConnected(true);
+          setError("");
+        }
+      };
+
+      socket.onclose = () => {
+        if (!active) return;
+        setConnected(false);
+        reconnectRef.current = setTimeout(connect, 2000);
+      };
+
+      socket.onerror = () => {
+        if (active) setConnected(false);
+      };
+
+      socket.onmessage = async event => {
+        try {
+          const data = JSON.parse(event.data);
+
+          if (data.type === "presence_snapshot") {
+            setOnlineUsers(new Set(data.online_user_ids || []));
+          }
+
+          if (data.type === "presence") {
+            setOnlineUsers(previous => {
+              const next = new Set(previous);
+              if (data.status === "online") next.add(data.user_id);
+              else next.delete(data.user_id);
+              return next;
+            });
+          }
+
+          if (data.type === "message") {
+            const activeContact = selectedRef.current;
+            const isCurrentConversation =
+              activeContact?.user_id === data.from_user_id;
+
+            const incoming: LocalMessage = {
+              message_id: data.message_id,
+              conversation_id: conversationId(user.id, data.from_user_id),
+              from_user_id: data.from_user_id,
+              to_user_id: data.to_user_id,
+              text: data.text,
+              sent_at: data.sent_at,
+              status: isCurrentConversation ? "read" : "received",
+              reply_to_message_id: data.reply_to_message_id,
+              reply_to_text: data.reply_to_text
+            };
+
+            const db = await database;
+            await db.put("messages", incoming);
+
+            setAllMessages(previous => [
+              ...previous.filter(
+                message => message.message_id !== incoming.message_id
+              ),
+              incoming
+            ]);
+
+            if (isCurrentConversation) {
+              setMessages(previous => [
+                ...previous.filter(
+                  message => message.message_id !== incoming.message_id
+                ),
+                incoming
+              ]);
+
+              if (socket.readyState === WebSocket.OPEN) {
+                socket.send(JSON.stringify({
+                  type: "read_receipt",
+                  to_user_id: data.from_user_id,
+                  message_id: data.message_id
+                }));
+              }
+            }
+
+            const contact: Contact = {
+              user_id: data.from_user_id,
+              full_name: data.from_name || "ConnectX user",
+              username: "",
+              profile_picture_url: null
+            };
+
+            const existingContact = await db.get(
+              "contacts",
+              data.from_user_id
+            );
+
+            await saveContact({
+              ...contact,
+              ...(existingContact || {}),
+              full_name: data.from_name ||
+                existingContact?.full_name ||
+                "ConnectX user"
+            });
+          }
+
+          if (data.type === "delivery_status") {
+            const db = await database;
+            const existing = await db.get("messages", data.message_id);
+
+            if (existing) {
+              existing.status = data.status === "delivered"
+                ? "delivered"
+                : "offline";
+
+              await db.put("messages", existing);
+
+              setAllMessages(previous =>
+                previous.map(message =>
+                  message.message_id === existing.message_id
+                    ? existing
+                    : message
+                )
+              );
+
+              setMessages(previous =>
+                previous.map(message =>
+                  message.message_id === existing.message_id
+                    ? existing
+                    : message
+                )
+              );
+            }
+          }
+
+          if (data.type === "read_receipt") {
+            const db = await database;
+            const existing = await db.get("messages", data.message_id);
+
+            if (existing) {
+              existing.status = "read";
+              await db.put("messages", existing);
+
+              setAllMessages(previous =>
+                previous.map(message =>
+                  message.message_id === existing.message_id
+                    ? existing
+                    : message
+                )
+              );
+
+              setMessages(previous =>
+                previous.map(message =>
+                  message.message_id === existing.message_id
+                    ? existing
+                    : message
+                )
+              );
+            }
+          }
+
+          if (
+            data.type === "typing" &&
+            data.from_user_id === selectedRef.current?.user_id
+          ) {
+            setTyping(Boolean(data.is_typing));
+          }
+
+          if (data.type === "error") {
+            setError(data.detail || "A chat error occurred.");
+          }
+        } catch {
+          setError("Unable to process a server message.");
+        }
+      };
+    };
+
+    connect();
+
+    return () => {
+      active = false;
+
+      if (reconnectRef.current) {
+        clearTimeout(reconnectRef.current);
+      }
+
+      socketRef.current?.close();
+      socketRef.current = null;
+    };
+  }, [token, user.id]);
+
+  // Search people without replacing the recent-chat list.
+  useEffect(() => {
+    const term = query.trim();
+
+    if (!term) {
+      setSearchResults([]);
+      setSearching(false);
+      return;
+    }
+
+    let cancelled = false;
+
+    const timer = setTimeout(async () => {
+      setSearching(true);
+      setError("");
+
+      try {
+        const response = await fetch(
+          `${API}/api/users/search?q=${encodeURIComponent(term)}`,
+          {
+            headers: { Authorization: `Bearer ${token}` }
+          }
+        );
+
+        if (!response.ok) throw new Error("User search failed.");
+
+        const results: Contact[] = await response.json();
+
+        if (!cancelled) {
+          setSearchResults(results);
+
+          const db = await database;
+          for (const contact of results) {
+            await db.put("contacts", contact);
+          }
+
+          if (!cancelled) {
+            setSavedContacts(previous => {
+              const merged = new Map(
+                previous.map(contact => [contact.user_id, contact])
+              );
+
+              results.forEach(contact =>
+                merged.set(contact.user_id, contact)
+              );
+
+              return Array.from(merged.values());
+            });
+          }
+        }
+      } catch {
+        if (!cancelled) {
+          setError("Unable to search users. Please try again.");
+        }
+      } finally {
+        if (!cancelled) setSearching(false);
+      }
+    }, 300);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [query, token]);
+
+  // Load the selected conversation from IndexedDB.
+  useEffect(() => {
+    let cancelled = false;
+
+    async function loadHistory() {
+      if (!selected) {
+        setMessages([]);
+        return;
+      }
+
+      const db = await database;
+      const history = await db.getAllFromIndex(
+        "messages",
+        "by-conversation",
+        conversationId(user.id, selected.user_id)
+      );
+
+      history.sort(
+        (a, b) =>
+          new Date(a.sent_at).getTime() -
+          new Date(b.sent_at).getTime()
+      );
+
+      if (!cancelled) {
+        setMessages(history);
+        void markConversationRead(selected.user_id);
+      }
+    }
+
+    void loadHistory();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [selected?.user_id, user.id]);
+
+  useEffect(() => {
+    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [messages]);
+
+  const sendTyping = (isTyping: boolean) => {
+    const socket = socketRef.current;
+    const contact = selectedRef.current;
+
+    if (socket?.readyState === WebSocket.OPEN && contact) {
+      socket.send(JSON.stringify({
+        type: "typing",
+        to_user_id: contact.user_id,
+        is_typing: isTyping
+      }));
+    }
+  };
+
+  const handleTextChange = (value: string) => {
+    setMessageText(value);
+    sendTyping(true);
+
+    if (typingRef.current) clearTimeout(typingRef.current);
+
+    typingRef.current = setTimeout(() => {
+      sendTyping(false);
+    }, 900);
+  };
+
+  const sendMessage = async (event: React.FormEvent) => {
+    event.preventDefault();
+
+    const text = messageText.trim();
+    const socket = socketRef.current;
+    const contact = selectedRef.current;
+
+    if (
+      !text ||
+      !contact ||
+      !socket ||
+      socket.readyState !== WebSocket.OPEN
+    ) {
+      return;
+    }
+
+    const message: LocalMessage = {
+      message_id: crypto.randomUUID(),
+      conversation_id: conversationId(user.id, contact.user_id),
+      from_user_id: user.id,
+      to_user_id: contact.user_id,
+      text,
+      sent_at: new Date().toISOString(),
+      status: "sending",
+      ...(replyingTo
+        ? {
+            reply_to_message_id: replyingTo.message_id,
+            reply_to_text: replyingTo.text
+          }
+        : {})
+    };
+
+    const db = await database;
+    await db.put("messages", message);
+
+    setMessages(previous => [...previous, message]);
+    setAllMessages(previous => [...previous, message]);
+
+    setMessageText("");
+    setReplyingTo(null);
+    sendTyping(false);
+
+    socket.send(JSON.stringify({
+      type: "message",
+      message_id: message.message_id,
+      to_user_id: contact.user_id,
+      text,
+      sent_at: message.sent_at,
+      reply_to_message_id: message.reply_to_message_id,
+      reply_to_text: message.reply_to_text
+    }));
+  };
+
+  const displayedContacts = query.trim()
+    ? searchResults
+    : [];
+
+  return (
+    <main className="chat-app">
+      <aside className={`chat-sidebar ${selected ? "sidebar-hidden" : ""}`}>
+        <header className="chat-sidebar-header">
+          <div className="chat-brand">
+            <span className="chat-brand-icon">
+              <MessageCircle />
+            </span>
+            <span>Connect<span>X</span></span>
+          </div>
+
+          <button
+            className="chat-icon-button"
+            onClick={onLogout}
+            title="Logout"
+          >
+            <LogOut size={19} />
+          </button>
+        </header>
+
+        <div className="current-user">
+          <div className="avatar">
+            {user.full_name.charAt(0).toUpperCase()}
+          </div>
+
+          <div className="current-user-info">
+            <strong>{user.full_name}</strong>
+            <span>@{user.username}</span>
+          </div>
+
+          <span
+            className={`connection-indicator ${
+              connected ? "is-connected" : ""
+            }`}
+            title={connected ? "Connected" : "Connecting"}
+          />
+        </div>
+
+        <div className="chat-search">
+          <Search size={19} />
+          <input
+            value={query}
+            onChange={event => setQuery(event.target.value)}
+            placeholder="Search people by name or username"
+          />
+          {searching && (
+            <RefreshCw className="search-spinner" size={16} />
+          )}
+        </div>
+
+        <div className="contact-list">
+          {!query.trim() ? (
+            <>
+              <div className="contact-heading">RECENT CHATS</div>
+
+              {recentChats.map(chat => (
+                <button
+                  key={chat.id}
+                  className={`contact-item recent-contact-item ${
+                    selected?.user_id === chat.contact.user_id
+                      ? "contact-active"
+                      : ""
+                  }`}
+                  onClick={() => openConversation(chat.contact)}
+                >
+                  <div className="avatar contact-avatar">
+                    {chat.contact.full_name.charAt(0).toUpperCase()}
+                  </div>
+
+                  <div className="contact-info recent-contact-info">
+                    <div className="recent-contact-top">
+                      <strong>{chat.contact.full_name}</strong>
+                      <time>{formatChatTime(chat.lastMessage.sent_at)}</time>
+                    </div>
+
+                    <div className="recent-contact-bottom">
+                      <span className="recent-preview">
+                        {chat.lastMessage.from_user_id === user.id
+                          ? "You: "
+                          : ""}
+                        {chat.lastMessage.text}
+                      </span>
+
+                      {chat.unreadCount > 0 && (
+                        <span className="unread-count">
+                          {chat.unreadCount > 99
+                            ? "99+"
+                            : chat.unreadCount}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+
+                  <span
+                    className={`online-dot ${
+                      onlineUsers.has(chat.contact.user_id)
+                        ? "online"
+                        : ""
+                    }`}
+                  />
+                </button>
+              ))}
+
+              {recentChats.length === 0 && (
+                <div className="empty-contacts">
+                  <MessageCircle size={25} />
+                  <p>Your recent conversations will appear here.</p>
+                  <span>Search for someone to start chatting.</span>
+                </div>
+              )}
+            </>
+          ) : (
+            <>
+              <div className="contact-heading">PEOPLE</div>
+
+              {displayedContacts.map(contact => (
+                <button
+                  key={contact.user_id}
+                  className={`contact-item ${
+                    selected?.user_id === contact.user_id
+                      ? "contact-active"
+                      : ""
+                  }`}
+                  onClick={() => openConversation(contact)}
+                >
+                  <div className="avatar contact-avatar">
+                    {contact.full_name.charAt(0).toUpperCase()}
+                  </div>
+
+                  <div className="contact-info">
+                    <strong>{contact.full_name}</strong>
+                    <span>@{contact.username}</span>
+                  </div>
+
+                  <span
+                    className={`online-dot ${
+                      onlineUsers.has(contact.user_id) ? "online" : ""
+                    }`}
+                  />
+                </button>
+              ))}
+
+              {!searching && displayedContacts.length === 0 && (
+                <div className="empty-contacts">
+                  <p>No matching users found.</p>
+                </div>
+              )}
+            </>
+          )}
+        </div>
+
+        <footer className="sidebar-footer">
+          <span className={connected ? "footer-online" : ""}>
+            {connected ? <Wifi size={15} /> : <WifiOff size={15} />}
+            {connected ? "Connected" : "Reconnecting"}
+          </span>
+          <span>ConnectX</span>
+        </footer>
+      </aside>
+
+      <section
+        className={`chat-main ${selected ? "chat-main-visible" : ""}`}
+      >
+        {selected ? (
+          <>
+            <header className="conversation-header">
+              <button
+                className="chat-icon-button mobile-back"
+                onClick={() => {
+                  selectedRef.current = null;
+                  setSelected(null);
+                }}
+                aria-label="Back to recent chats"
+              >
+                <ArrowLeft size={21} />
+              </button>
+
+              <div className="avatar">
+                {selected.full_name.charAt(0).toUpperCase()}
+              </div>
+
+              <div className="conversation-user">
+                <strong>{selected.full_name}</strong>
+                <span>
+                  <Circle size={8} fill="currentColor" />
+                  {onlineUsers.has(selected.user_id) ? "Online" : "Offline"}
+                </span>
+              </div>
+            </header>
+
+            {error && <div className="chat-error">{error}</div>}
+
+            <div className="message-area">
+              <div className="conversation-intro">
+                <div className="avatar intro-avatar">
+                  {selected.full_name.charAt(0).toUpperCase()}
+                </div>
+                <h2>{selected.full_name}</h2>
+                <p>@{selected.username}</p>
+                <span>Your conversation</span>
+              </div>
+
+              {messages.map(message => {
+                const mine = message.from_user_id === user.id;
+
+                return (
+                  <div
+                    key={message.message_id}
+                    className={`message-row ${
+                      mine ? "message-mine" : ""
+                    }`}
+                  >
+                    <div className="message-bubble">
+                      {message.reply_to_message_id && (
+                        <div className="reply-quote">
+                          <span>
+                            {mine ? "You replied to" : "Replying to"}
+                          </span>
+                          <p>{message.reply_to_text}</p>
+                        </div>
+                      )}
+
+                      <p>{message.text}</p>
+
+                      <div className="message-meta">
+                        <time>
+                          {new Date(message.sent_at).toLocaleTimeString(
+                            [],
+                            {
+                              hour: "2-digit",
+                              minute: "2-digit"
+                            }
+                          )}
+                        </time>
+
+                        {mine && (
+                          <span>
+                            {message.status === "read" ? "Seen" :
+                             message.status === "delivered" ? "Delivered" :
+                             message.status === "offline" ? "Not delivered" :
+                             message.status === "sending" ? "Sending..." : ""}
+                          </span>
+                        )}
+                      </div>
+
+                      <button
+                        type="button"
+                        className="message-reply-button"
+                        onClick={() => {
+                          setReplyingTo(message);
+                          document.querySelector<HTMLInputElement>(
+                            ".message-composer input"
+                          )?.focus();
+                        }}
+                        title="Reply to this message"
+                        aria-label="Reply to this message"
+                      >
+                        <Reply size={15} />
+                        <span>Reply</span>
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+
+              {typing && (
+                <div className="typing-label">Typing...</div>
+              )}
+
+              <div ref={bottomRef} />
+            </div>
+
+            <form className="message-composer" onSubmit={sendMessage}>
+              {replyingTo && (
+                <div className="reply-composer-preview">
+                  <div>
+                    <strong>
+                      Replying to {replyingTo.from_user_id === user.id
+                        ? "yourself"
+                        : selected.full_name}
+                    </strong>
+                    <p>{replyingTo.text}</p>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => setReplyingTo(null)}
+                    aria-label="Cancel reply"
+                    title="Cancel reply"
+                  >
+                    <X size={18} />
+                  </button>
+                </div>
+              )}
+
+              <input
+                value={messageText}
+                onChange={event => handleTextChange(event.target.value)}
+                placeholder="Write a message..."
+                maxLength={4000}
+                disabled={!connected}
+              />
+
+              <button
+                type="submit"
+                disabled={!connected || !messageText.trim()}
+                aria-label="Send message"
+              >
+                <Send size={19} />
+              </button>
+            </form>
+          </>
+        ) : (
+          <div className="chat-placeholder">
+            <div className="placeholder-icon">
+              <MessageCircle size={36} />
+            </div>
+            <h1>Your conversations, all in one place.</h1>
+            <p>
+              Your recent chats will appear here. Search for someone
+              to start a new conversation.
+            </p>
+          </div>
+        )}
+      </section>
+    </main>
+  );
+}
+
+export default ChatDashboard;
