@@ -1,4 +1,5 @@
-﻿from datetime import datetime, timezone
+
+from datetime import datetime, timezone
 import re
 
 import jwt
@@ -13,14 +14,20 @@ from app.core.config import settings
 from app.db.session import SessionLocal
 from app.models.user import User
 
+from .call_signaling import (
+    CALL_EVENT_TYPES,
+    end_calls_for_user,
+    handle_call_event,
+)
+
 router = APIRouter()
 
 MESSAGE_ID_PATTERN = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 MAX_MESSAGE_LENGTH = 4000
 
-# Durable queue for messages that have not yet been acknowledged by the
-# recipient's browser. Chat history itself remains in browser IndexedDB.
+# Durable queue for messages that have not yet been acknowledged.
 pending_metadata = MetaData()
+
 pending_messages = Table(
     "pending_messages",
     pending_metadata,
@@ -29,12 +36,16 @@ pending_messages = Table(
     Column("recipient_id", Integer, nullable=False, index=True),
     Column("payload", JSON, nullable=False),
     Column("created_at", DateTime(timezone=True), nullable=False),
-    Index("ix_pending_messages_recipient_created", "recipient_id", "created_at"),
+    Index(
+        "ix_pending_messages_recipient_created",
+        "recipient_id",
+        "created_at",
+    ),
 )
 
 
 def ensure_pending_messages_table():
-    """Create the queue table if it does not exist (safe on existing databases)."""
+    """Create the queue table if it does not exist."""
     db: Session = SessionLocal()
     try:
         pending_metadata.create_all(
@@ -47,14 +58,16 @@ def ensure_pending_messages_table():
 
 
 def store_pending_message(message: dict) -> bool:
-    """Persist a message before attempting delivery; duplicate IDs are idempotent."""
+    """Persist a message before attempting delivery."""
     db: Session = SessionLocal()
     try:
         existing = db.execute(
             select(
                 pending_messages.c.sender_id,
                 pending_messages.c.recipient_id,
-            ).where(pending_messages.c.message_id == message["message_id"])
+            ).where(
+                pending_messages.c.message_id == message["message_id"]
+            )
         ).first()
 
         if existing:
@@ -63,13 +76,15 @@ def store_pending_message(message: dict) -> bool:
                 and existing.recipient_id == message["to_user_id"]
             )
 
-        db.execute(insert(pending_messages).values(
-            message_id=message["message_id"],
-            sender_id=message["from_user_id"],
-            recipient_id=message["to_user_id"],
-            payload=message,
-            created_at=datetime.now(timezone.utc),
-        ))
+        db.execute(
+            insert(pending_messages).values(
+                message_id=message["message_id"],
+                sender_id=message["from_user_id"],
+                recipient_id=message["to_user_id"],
+                payload=message,
+                created_at=datetime.now(timezone.utc),
+            )
+        )
         db.commit()
         return True
     finally:
@@ -84,13 +99,14 @@ def get_pending_messages(recipient_id: int) -> list[dict]:
             .where(pending_messages.c.recipient_id == recipient_id)
             .order_by(pending_messages.c.created_at.asc())
         ).scalars().all()
+
         return list(rows)
     finally:
         db.close()
 
 
 def acknowledge_pending_message(message_id: str, recipient_id: int):
-    """Delete only when the authenticated intended recipient acknowledges it."""
+    """Delete only when the intended recipient acknowledges."""
     db: Session = SessionLocal()
     try:
         row = db.execute(
@@ -99,6 +115,7 @@ def acknowledge_pending_message(message_id: str, recipient_id: int):
                 pending_messages.c.recipient_id == recipient_id,
             )
         ).first()
+
         if not row:
             return None
 
@@ -109,6 +126,7 @@ def acknowledge_pending_message(message_id: str, recipient_id: int):
             )
         )
         db.commit()
+
         return row.sender_id
     finally:
         db.close()
@@ -161,7 +179,11 @@ class ConnectionManager:
 
         return delivered
 
-    async def broadcast(self, message: dict, exclude_user: int | None = None):
+    async def broadcast(
+        self,
+        message: dict,
+        exclude_user: int | None = None,
+    ):
         for user_id in list(self.active_connections.keys()):
             if user_id == exclude_user:
                 continue
@@ -177,7 +199,7 @@ def authenticate_token(token: str) -> int | None:
         payload = jwt.decode(
             token,
             settings.SECRET_KEY,
-            algorithms=["HS256"]
+            algorithms=["HS256"],
         )
 
         user_id = payload.get("sub")
@@ -222,20 +244,20 @@ def get_user_name(user_id: int) -> str | None:
 async def send_error(websocket: WebSocket, detail: str):
     await websocket.send_json({
         "type": "error",
-        "detail": detail
+        "detail": detail,
     })
 
 
 @router.websocket("/ws/chat")
 async def chat_endpoint(websocket: WebSocket):
-    # Local development authentication.
-    # Production should use short-lived, single-use WebSocket tickets.
+
+    # WebSocket authentication.
     token = websocket.query_params.get("token")
 
     if not token:
         await websocket.close(
             code=1008,
-            reason="Authentication required"
+            reason="Authentication required",
         )
         return
 
@@ -244,7 +266,7 @@ async def chat_endpoint(websocket: WebSocket):
     if user_id is None:
         await websocket.close(
             code=1008,
-            reason="Invalid authentication"
+            reason="Invalid authentication",
         )
         return
 
@@ -253,43 +275,50 @@ async def chat_endpoint(websocket: WebSocket):
     if sender_name is None:
         await websocket.close(
             code=1008,
-            reason="User not found"
+            reason="User not found",
         )
         return
 
     try:
         ensure_pending_messages_table()
     except Exception:
-        await websocket.close(code=1011, reason="Offline message storage unavailable")
+        await websocket.close(
+            code=1011,
+            reason="Offline message storage unavailable",
+        )
         return
 
     became_online = await manager.connect(user_id, websocket)
 
     try:
-        # Tell this connection which users are currently online.
+        # Send current online users to this connection.
         await websocket.send_json({
             "type": "presence_snapshot",
             "online_user_ids": [
                 online_id
                 for online_id in manager.online_users()
                 if online_id != user_id
-            ]
+            ],
         })
 
-        # Broadcast only when the first connection for this user opens.
+        # Announce online only for the first connection.
         if became_online:
-            await manager.broadcast({
-                "type": "presence",
-                "user_id": user_id,
-                "status": "online"
-            }, exclude_user=user_id)
+            await manager.broadcast(
+                {
+                    "type": "presence",
+                    "user_id": user_id,
+                    "status": "online",
+                },
+                exclude_user=user_id,
+            )
 
-        # Replay unacknowledged messages in order. The client acknowledges only
-        # after writing each message to IndexedDB; until then it stays queued.
+        # Replay unacknowledged messages.
         for pending_message in get_pending_messages(user_id):
             await websocket.send_json(pending_message)
 
         while True:
+
+            # Receive the event BEFORE reading its type.
             try:
                 data = await websocket.receive_json()
             except ValueError:
@@ -302,7 +331,22 @@ async def chat_endpoint(websocket: WebSocket):
 
             event_type = data.get("type")
 
+            # ==========================================
+            # WEBRTC VOICE / VIDEO CALL SIGNALLING
+            # ==========================================
+            if event_type in CALL_EVENT_TYPES:
+                await handle_call_event(
+                    user_id,
+                    data,
+                    websocket,
+                    manager,
+                    get_user_name,
+                )
+                continue
+
+            # ==========================================
             # REAL-TIME TEXT MESSAGE
+            # ==========================================
             if event_type == "message":
 
                 try:
@@ -334,20 +378,23 @@ async def chat_endpoint(websocket: WebSocket):
                 if not message_text or len(message_text) > MAX_MESSAGE_LENGTH:
                     await send_error(
                         websocket,
-                        "Message must contain 1 to 4000 characters"
+                        "Message must contain 1 to 4000 characters",
                     )
                     continue
 
                 if not valid_timestamp(sent_at):
                     await send_error(
                         websocket,
-                        "A valid timezone-aware sent_at timestamp is required"
+                        "A valid timezone-aware sent_at timestamp is required",
                     )
                     continue
 
                 if reply_to_message_id is not None:
                     if not valid_message_id(reply_to_message_id):
-                        await send_error(websocket, "Invalid reply message ID")
+                        await send_error(
+                            websocket,
+                            "Invalid reply message ID",
+                        )
                         continue
 
                     if (
@@ -355,7 +402,10 @@ async def chat_endpoint(websocket: WebSocket):
                         or not reply_to_text.strip()
                         or len(reply_to_text) > MAX_MESSAGE_LENGTH
                     ):
-                        await send_error(websocket, "Invalid reply preview")
+                        await send_error(
+                            websocket,
+                            "Invalid reply preview",
+                        )
                         continue
                 else:
                     reply_to_text = None
@@ -376,113 +426,170 @@ async def chat_endpoint(websocket: WebSocket):
                     "sent_at": sent_at,
                     "reply_to_message_id": reply_to_message_id,
                     "reply_to_text": reply_to_text,
-                    "received_at": datetime.now(timezone.utc).isoformat()
+                    "received_at": datetime.now(timezone.utc).isoformat(),
                 }
 
                 try:
                     stored = store_pending_message(message)
                 except Exception:
-                    await send_error(websocket, "Unable to queue message for delivery")
+                    await send_error(
+                        websocket,
+                        "Unable to queue message for delivery",
+                    )
                     continue
 
                 if not stored:
-                    await send_error(websocket, "Message ID already belongs to another delivery")
+                    await send_error(
+                        websocket,
+                        "Message ID already belongs to another delivery",
+                    )
                     continue
 
-                # Queue acceptance is not the same as recipient delivery.
-                # The sender becomes delivered only after recipient IndexedDB ack.
                 await websocket.send_json({
                     "type": "delivery_status",
                     "message_id": message_id,
-                    "status": "queued"
+                    "status": "queued",
                 })
 
-                # Best-effort immediate delivery. The durable row remains until ack.
+                # Durable queue remains until recipient acknowledgement.
                 await manager.send_to_user(recipient_id, message)
 
-            # RECIPIENT ACKNOWLEDGES AFTER SAVING TO INDEXEDDB
+            # ==========================================
+            # MESSAGE ACKNOWLEDGEMENT
+            # ==========================================
             elif event_type == "message_ack":
+
                 message_id = data.get("message_id")
+
                 if not valid_message_id(message_id):
-                    await send_error(websocket, "Invalid message acknowledgement")
+                    await send_error(
+                        websocket,
+                        "Invalid message acknowledgement",
+                    )
                     continue
 
                 try:
-                    sender_id = acknowledge_pending_message(message_id, user_id)
+                    sender_id = acknowledge_pending_message(
+                        message_id,
+                        user_id,
+                    )
                 except Exception:
-                    await send_error(websocket, "Unable to acknowledge pending message")
+                    await send_error(
+                        websocket,
+                        "Unable to acknowledge pending message",
+                    )
                     continue
 
                 if sender_id is not None:
-                    await manager.send_to_user(sender_id, {
-                        "type": "delivery_status",
-                        "message_id": message_id,
-                        "status": "delivered"
-                    })
+                    await manager.send_to_user(
+                        sender_id,
+                        {
+                            "type": "delivery_status",
+                            "message_id": message_id,
+                            "status": "delivered",
+                        },
+                    )
 
+            # ==========================================
             # MESSAGE EDIT / DELETE / REACTION
-            elif event_type in {"message_edit", "message_delete", "message_reaction"}:
+            # ==========================================
+            elif event_type in {
+                "message_edit",
+                "message_delete",
+                "message_reaction",
+            }:
+
                 try:
                     recipient_id = int(data.get("to_user_id"))
                 except (ValueError, TypeError):
-                    await send_error(websocket, "Invalid event recipient")
+                    await send_error(
+                        websocket,
+                        "Invalid event recipient",
+                    )
                     continue
 
                 message_id = data.get("message_id")
+
                 if recipient_id <= 0 or recipient_id == user_id:
-                    await send_error(websocket, "Invalid event recipient")
+                    await send_error(
+                        websocket,
+                        "Invalid event recipient",
+                    )
                     continue
+
                 if not valid_message_id(message_id):
                     await send_error(websocket, "Invalid message ID")
                     continue
+
                 if get_user_name(recipient_id) is None:
                     await send_error(websocket, "Recipient not found")
                     continue
 
                 if event_type == "message_edit":
+
                     message_text = data.get("text")
+
                     if (
                         not isinstance(message_text, str)
                         or not message_text.strip()
                         or len(message_text.strip()) > MAX_MESSAGE_LENGTH
                     ):
-                        await send_error(websocket, "Edited message must contain 1 to 4000 characters")
+                        await send_error(
+                            websocket,
+                            "Edited message must contain 1 to 4000 characters",
+                        )
                         continue
+
                     forwarded = {
                         "type": "message_edit",
                         "message_id": message_id,
                         "from_user_id": user_id,
                         "to_user_id": recipient_id,
                         "text": message_text.strip(),
-                        "edited_at": datetime.now(timezone.utc).isoformat()
+                        "edited_at": datetime.now(timezone.utc).isoformat(),
                     }
+
                 elif event_type == "message_delete":
+
                     forwarded = {
                         "type": "message_delete",
                         "message_id": message_id,
                         "from_user_id": user_id,
                         "to_user_id": recipient_id,
-                        "deleted_at": datetime.now(timezone.utc).isoformat()
+                        "deleted_at": datetime.now(timezone.utc).isoformat(),
                     }
+
                 else:
+
                     emoji = data.get("emoji")
                     action = data.get("action")
-                    allowed_emojis = {"❤️", "😂", "👍", "😮", "😢", "🔥", "👏", "🙏"}
-                    if emoji not in allowed_emojis or action not in {"add", "remove"}:
+
+                    allowed_emojis = {
+                        "❤️", "😂", "👍", "😮",
+                        "😢", "🔥", "👏", "🙏",
+                    }
+
+                    if (
+                        emoji not in allowed_emojis
+                        or action not in {"add", "remove"}
+                    ):
                         await send_error(websocket, "Invalid reaction")
                         continue
+
                     forwarded = {
                         "type": "message_reaction",
                         "message_id": message_id,
                         "from_user_id": user_id,
                         "to_user_id": recipient_id,
                         "emoji": emoji,
-                        "action": action
+                        "action": action,
                     }
 
                 await manager.send_to_user(recipient_id, forwarded)
 
+            # ==========================================
             # READ RECEIPT
+            # ==========================================
             elif event_type == "read_receipt":
 
                 recipient_id = data.get("to_user_id")
@@ -491,11 +598,17 @@ async def chat_endpoint(websocket: WebSocket):
                 try:
                     recipient_id = int(recipient_id)
                 except (ValueError, TypeError):
-                    await send_error(websocket, "Invalid receipt recipient")
+                    await send_error(
+                        websocket,
+                        "Invalid receipt recipient",
+                    )
                     continue
 
                 if recipient_id <= 0 or recipient_id == user_id:
-                    await send_error(websocket, "Invalid receipt recipient")
+                    await send_error(
+                        websocket,
+                        "Invalid receipt recipient",
+                    )
                     continue
 
                 if not valid_message_id(message_id):
@@ -511,21 +624,23 @@ async def chat_endpoint(websocket: WebSocket):
                     "message_id": message_id,
                     "from_user_id": user_id,
                     "to_user_id": recipient_id,
-                    "read_at": datetime.now(timezone.utc).isoformat()
+                    "read_at": datetime.now(timezone.utc).isoformat(),
                 }
 
                 delivered = await manager.send_to_user(
                     recipient_id,
-                    receipt
+                    receipt,
                 )
 
                 await websocket.send_json({
                     "type": "receipt_status",
                     "message_id": message_id,
-                    "status": "delivered" if delivered else "offline"
+                    "status": "delivered" if delivered else "offline",
                 })
 
+            # ==========================================
             # TYPING INDICATOR
+            # ==========================================
             elif event_type == "typing":
 
                 try:
@@ -542,11 +657,14 @@ async def chat_endpoint(websocket: WebSocket):
                     await send_error(websocket, "Recipient not found")
                     continue
 
-                await manager.send_to_user(recipient_id, {
-                    "type": "typing",
-                    "from_user_id": user_id,
-                    "is_typing": bool(data.get("is_typing", False))
-                })
+                await manager.send_to_user(
+                    recipient_id,
+                    {
+                        "type": "typing",
+                        "from_user_id": user_id,
+                        "is_typing": bool(data.get("is_typing", False)),
+                    },
+                )
 
             else:
                 await send_error(websocket, "Unsupported event type")
@@ -557,10 +675,16 @@ async def chat_endpoint(websocket: WebSocket):
     finally:
         became_offline = manager.disconnect(user_id, websocket)
 
-        # Don't announce offline while another tab/device remains connected.
+        # Only end calls and announce offline when the last connection closes.
         if became_offline:
-            await manager.broadcast({
-                "type": "presence",
-                "user_id": user_id,
-                "status": "offline"
-            }, exclude_user=user_id)
+
+            await end_calls_for_user(user_id, manager)
+
+            await manager.broadcast(
+                {
+                    "type": "presence",
+                    "user_id": user_id,
+                    "status": "offline",
+                },
+                exclude_user=user_id,
+            )
